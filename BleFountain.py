@@ -7,27 +7,22 @@ import hashlib
 import os
 import queue
 import time
+from ctypes import c_void_p
 
 import dialogs
 import ui
 from objc_util import ObjCClass, ObjCInstance, create_objc_class, nsdata_to_bytes, on_main_thread
 
-# The UUID and manufacturer-data paths carry this same 16-byte wire frame.
-FRAME_MARKER = b"BF"
-VERSION = 1
-MANIFEST_KIND = 1
-SYMBOL_KIND = 2
+# A 16-byte wire frame: a 3-byte header (kind bit, 7-bit transfer id, 16-bit sequence) plus a 13-byte payload.
+MANIFEST_KIND = 0
+SYMBOL_KIND = 1
 FRAME_SIZE = 16
-FRAME_PAYLOAD_SIZE = 7
-MANIFEST_SIZE = 43
+HEADER_SIZE = 3
+FRAME_PAYLOAD_SIZE = 13
+MANIFEST_SIZE = 26
 BLOCK_SIZE = FRAME_PAYLOAD_SIZE
 SESSION_TIMEOUT = 600.0
 OUTPUT_DIRECTORY = os.path.expanduser("~/Documents")
-CORE_BLUETOOTH_DELEGATE = None
-CORE_BLUETOOTH_RECEIVER = None
-CORE_BLUETOOTH_APP = None
-CORE_BLUETOOTH_SENDER = None
-CORE_BLUETOOTH_SEND_DELEGATE = None
 
 class DotNetRandom(object):
     """Reproduce the .NET Framework System.Random sequence used by the sender."""
@@ -109,19 +104,19 @@ def decode_frame(value):
     wire[1], wire[2] = wire[2], wire[1]
     wire[4], wire[5] = wire[5], wire[4]
     wire[6], wire[7] = wire[7], wire[6]
-    if wire[:2] != FRAME_MARKER or wire[2] != VERSION or wire[3] not in (MANIFEST_KIND, SYMBOL_KIND):
+    kind = (wire[0] >> 7) & 0x01
+    if kind not in (MANIFEST_KIND, SYMBOL_KIND):
         return None
-    return (wire[3], read_uint(wire, 4, 2), read_uint(wire, 6, 3), bytes(wire[9:16]))
+    transfer_id = wire[0] & 0x7F
+    sequence = read_uint(wire, 1, 2)
+    return (kind, transfer_id, sequence, bytes(wire[HEADER_SIZE:FRAME_SIZE]))
 
 def encode_frame(kind, transfer_id, sequence, payload):
     """Encode a protocol frame as its canonical service UUID string."""
     wire = bytearray(FRAME_SIZE)
-    wire[0:2] = FRAME_MARKER
-    wire[2] = VERSION
-    wire[3] = kind
-    wire[4:6] = transfer_id.to_bytes(2, "little")
-    wire[6:9] = sequence.to_bytes(3, "little")
-    wire[9:9 + len(payload)] = payload
+    wire[0] = ((kind & 0x01) << 7) | (transfer_id & 0x7F)
+    wire[1:3] = sequence.to_bytes(2, "little")
+    wire[3:3 + len(payload)] = payload
     text = bytes(wire).hex()
     return "{}-{}-{}-{}-{}".format(text[:8], text[8:12], text[12:16], text[16:20], text[20:])
 
@@ -130,7 +125,7 @@ class FountainFrameBroadcaster(object):
 
     def __init__(self, data):
         """Prepare source blocks and a transfer manifest for the given file."""
-        self.transfer_id = int.from_bytes(os.urandom(2), "little")
+        self.transfer_id = int.from_bytes(os.urandom(1), "little") & 0x7F
         self.blocks = []
         for offset in range(0, len(data), BLOCK_SIZE):
             block = bytearray(BLOCK_SIZE)
@@ -138,11 +133,11 @@ class FountainFrameBroadcaster(object):
             block[:len(part)] = part
             self.blocks.append(bytes(block))
         manifest = bytearray()
-        manifest.extend(self.transfer_id.to_bytes(2, "little"))
+        manifest.append(self.transfer_id & 0x7F)
         manifest.extend(len(data).to_bytes(4, "little"))
         manifest.append(BLOCK_SIZE)
         manifest.extend(len(self.blocks).to_bytes(4, "little"))
-        manifest.extend(hashlib.sha256(data).digest())
+        manifest.extend(hashlib.md5(data).digest())
         self.manifest = bytes(manifest)
         self.manifest_offset = 0
         self.sequence = 0
@@ -158,9 +153,9 @@ class FountainFrameBroadcaster(object):
         if not self.blocks:
             self.manifest_offset = 0
             return self.next_uuid()
-        if self.symbols_since_manifest >= 128 or self.sequence > 0xFFFFFF:
+        if self.symbols_since_manifest >= 128 or self.sequence > 0xFFFF:
             self.symbols_since_manifest = 0
-            self.sequence = 0 if self.sequence > 0xFFFFFF else self.sequence
+            self.sequence = 0 if self.sequence > 0xFFFF else self.sequence
             self.manifest_offset = 0
             return self.next_uuid()
         sequence = self.sequence
@@ -173,13 +168,13 @@ class FountainFrameBroadcaster(object):
         return encode_frame(SYMBOL_KIND, self.transfer_id, sequence, bytes(payload))
 
 def decode_manifest(value, transfer_id):
-    """Validate and parse the shared 43-byte transfer manifest."""
+    """Validate and parse the shared 42-byte transfer manifest."""
     if len(value) != MANIFEST_SIZE:
         raise ValueError("Invalid manifest length")
-    manifest_id = read_uint(value, 0, 2)
-    data_length = read_uint(value, 2, 4)
-    block_size = value[6]
-    block_count = read_uint(value, 7, 4)
+    manifest_id = value[0] & 0x7F
+    data_length = read_uint(value, 1, 4)
+    block_size = value[5]
+    block_count = read_uint(value, 6, 4)
     if manifest_id != transfer_id:
         raise ValueError("Transfer identifier mismatch")
     if data_length > 0x7FFFFFFF:
@@ -193,7 +188,7 @@ def decode_manifest(value, transfer_id):
         "data_length": data_length,
         "block_size": block_size,
         "block_count": block_count,
-        "sha256": value[11:43],
+        "md5": value[10:26],
     }
 
 class TransferDecoder(object):
@@ -203,7 +198,8 @@ class TransferDecoder(object):
         """Initialize decoder state for one validated manifest."""
         self.manifest = manifest
         self.seen = set()
-        self.rows = {}
+        self.row_masks = {}
+        self.row_values = {}
         self.solved = {}
         self.rank = 0
 
@@ -225,38 +221,44 @@ class TransferDecoder(object):
         while variables:
             lowest_bit = variables & -variables
             pivot = lowest_bit.bit_length() - 1
-            row = self.rows.get(pivot)
-            if row is None:
+            row_mask = self.row_masks.get(pivot)
+            if row_mask is None:
                 row_variables = variables
                 row_value = bytes(reduced)
-                for other_pivot, (other_variables, other_value) in list(self.rows.items()):
+                for other_pivot, other_variables in list(self.row_masks.items()):
                     if (other_variables >> pivot) & 1:
-                        self.rows[other_pivot] = (
-                            other_variables ^ row_variables,
-                            bytes(left ^ right for left, right in zip(other_value, row_value)),
+                        self.row_masks[other_pivot] = other_variables ^ row_variables
+                        other_value = self.row_values[other_pivot]
+                        self.row_values[other_pivot] = bytes(
+                            left ^ right for left, right in zip(other_value, row_value)
                         )
-                self.rows[pivot] = (row_variables, row_value)
+                self.row_masks[pivot] = row_variables
+                self.row_values[pivot] = row_value
                 self.rank += 1
                 self.solved = {
-                    row_variables.bit_length() - 1: row_value
-                    for row_variables, row_value in self.rows.values()
-                    if row_variables & (row_variables - 1) == 0
+                    row_mask.bit_length() - 1: self.row_values[row_pivot]
+                    for row_pivot, row_mask in self.row_masks.items()
+                    if row_mask & (row_mask - 1) == 0
                 }
                 break
-            variables ^= row[0]
+            variables ^= row_mask
             for index in range(size):
-                reduced[index] ^= row[1][index]
+                reduced[index] ^= self.row_values[pivot][index]
 
         if self.rank != count:
             return None
-        for pivot in sorted(self.rows, reverse=True):
-            row_variables, row_value = self.rows[pivot]
+        for pivot in sorted(self.row_masks, reverse=True):
+            row_variables = self.row_masks[pivot]
+            row_value = self.row_values[pivot]
             value = bytearray(row_value)
-            for variable in row_variables:
-                if variable != pivot:
-                    solved_value = self.solved[variable]
-                    for index in range(size):
-                        value[index] ^= solved_value[index]
+            remaining = row_variables & ~(1 << pivot)
+            while remaining:
+                bit = remaining & -remaining
+                variable = bit.bit_length() - 1
+                solved_value = self.solved[variable]
+                for index in range(size):
+                    value[index] ^= solved_value[index]
+                remaining ^= bit
             self.solved[pivot] = bytes(value)
         data = bytearray(self.manifest["data_length"])
         for block_index, block in self.solved.items():
@@ -265,7 +267,7 @@ class TransferDecoder(object):
             if length > 0:
                 data[offset:offset + length] = block[:length]
         result = bytes(data)
-        if hashlib.sha256(result).digest() == self.manifest["sha256"]:
+        if hashlib.md5(result).digest() == self.manifest["md5"]:
             return result
         self._reset()
         return None
@@ -273,15 +275,18 @@ class TransferDecoder(object):
     def _reset(self):
         """Clear accumulated equations after a digest mismatch."""
         self.seen.clear()
-        self.rows.clear()
+        self.row_masks.clear()
+        self.row_values.clear()
         self.solved.clear()
         self.rank = 0
 
 class BleFountainReceiver(object):
     """Scan BLE advertisements, reconstruct transfers, and save verified files."""
 
-    def __init__(self):
+    def __init__(self, output_directory=OUTPUT_DIRECTORY, app=None):
         """Create a receiver and its thread-safe advertisement queue."""
+        self.app = app
+        self._delegate_class = None
         self.frames = queue.Queue()
         self.sessions = {}
         self.rejected = {}
@@ -294,14 +299,17 @@ class BleFountainReceiver(object):
         self.central = None
         self.delegate = None
         self.scanning = False
+        self.output_directory = output_directory
 
     def did_discover(self, advertisement_data):
         """Queue frames carried by service UUIDs or manufacturer-specific data."""
         service_uuids = advertisement_data.objectForKey_("kCBAdvDataServiceUUIDs")
         if service_uuids is not None:
             for uuid in service_uuids:
-                text = uuid.UUIDString()
-                self.frames.put(self._uuid_bytes(text))
+                text = str(uuid.UUIDString())
+                frame = self._uuid_bytes(text)
+                if frame is not None:
+                    self.frames.put(frame)
         manufacturer = advertisement_data.objectForKey_("kCBAdvDataManufacturerData")
         if manufacturer is not None:
             raw = nsdata_to_bytes(manufacturer)
@@ -311,22 +319,35 @@ class BleFountainReceiver(object):
                 self.frames.put(raw)
 
     @staticmethod
+    def _short_path(path):
+        """Replace the home directory prefix with ~ for display."""
+        home = os.path.expanduser("~")
+        if path.startswith(home):
+            return "~" + path[len(home):]
+        return path
+
+    @staticmethod
     def _uuid_bytes(value):
         """Convert a displayed UUID string to .NET Guid byte-array order."""
-        compact = value.replace("-", "")
-        wire = bytearray(bytes.fromhex(compact))
-        wire[0], wire[3] = wire[3], wire[0]
-        wire[1], wire[2] = wire[2], wire[1]
-        wire[4], wire[5] = wire[5], wire[4]
-        wire[6], wire[7] = wire[7], wire[6]
-        return bytes(wire)
+        try:
+            compact = value.replace("-", "")
+            wire = bytearray(bytes.fromhex(compact))
+            if len(wire) != FRAME_SIZE:
+                return None
+            wire[0], wire[3] = wire[3], wire[0]
+            wire[1], wire[2] = wire[2], wire[1]
+            wire[4], wire[5] = wire[5], wire[4]
+            wire[6], wire[7] = wire[7], wire[6]
+            return bytes(wire)
+        except (ValueError, AttributeError, IndexError, TypeError):
+            return None
 
     def start(self):
         """Start scanning and initialize a new reception session."""
         if self.scanning:
             return
         self._clear_pending_frames()
-        os.makedirs(OUTPUT_DIRECTORY, exist_ok=True)
+        os.makedirs(self.output_directory, exist_ok=True)
         self.reported_start = False
         self.scanning = True
         self._start_scan()
@@ -357,18 +378,16 @@ class BleFountainReceiver(object):
                 continue
             if not self.reported_start:
                 self.reported_start = True
-                print("BLE reception started.")
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.set_status("Receiving BLE broadcast")
-                    CORE_BLUETOOTH_APP.add_log("BLE reception started.")
+                if self.app is not None:
+                    self.app.set_status("Receiving BLE broadcast")
+                    self.app.add_log("BLE reception started.")
             transfer_id = frame[1]
             if transfer_id not in self.reported_transfers:
                 self.reported_transfers.add(transfer_id)
                 frame_name = "manifest" if frame[0] == MANIFEST_KIND else "symbol"
                 message = "Transfer {:04X}: first {} frame received.".format(transfer_id, frame_name)
-                print(message)
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.add_log(message)
+                if self.app is not None:
+                    self.app.add_log(message)
             if transfer_id not in self.rejected and transfer_id not in self.completed:
                 self._process_frame(frame)
             processed += 1
@@ -425,7 +444,7 @@ class BleFountainReceiver(object):
                 "complete": False,
             }
             if manifest["data_length"] == 0:
-                if hashlib.sha256(b"").digest() == manifest["sha256"]:
+                if hashlib.md5(b"").digest() == manifest["md5"]:
                     self._save(transfer_id, b"")
                 self.sessions.pop(transfer_id, None)
             else:
@@ -451,7 +470,7 @@ class BleFountainReceiver(object):
         suffix = 0
         while True:
             name = base + ("" if suffix == 0 else "-{}".format(suffix)) + ".bin"
-            path = os.path.join(OUTPUT_DIRECTORY, name)
+            path = os.path.join(self.output_directory, name)
             try:
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             except FileExistsError:
@@ -460,7 +479,6 @@ class BleFountainReceiver(object):
             try:
                 with os.fdopen(descriptor, "wb") as stream:
                     stream.write(data)
-                print("Verified {} bytes -> {}".format(len(data), path))
                 self.completed[transfer_id] = time.time() + SESSION_TIMEOUT
                 self.progress[transfer_id] = {
                     "rank": self.sessions.get(transfer_id, {}).get("manifest", {}).get("block_count", 0),
@@ -470,8 +488,8 @@ class BleFountainReceiver(object):
                     "complete": True,
                 }
                 self.saved_count += 1
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.add_log("Verified {} bytes -> {}".format(len(data), path))
+                if self.app is not None:
+                    self.app.add_log("Verified {} bytes -> {}".format(len(data), self._short_path(path)))
                 return
             except Exception:
                 try:
@@ -514,52 +532,49 @@ class BleFountainReceiver(object):
     @on_main_thread
     def _start_scan(self):
         """Create a CoreBluetooth central manager and begin scanning."""
-        global CORE_BLUETOOTH_DELEGATE, CORE_BLUETOOTH_RECEIVER, CORE_BLUETOOTH_APP
-
         def centralManager_didDiscoverPeripheral_advertisementData_RSSI_(_self, _cmd, central, peripheral, advertisement_data, rssi):
             """Forward one advertisement callback to the active receiver."""
-            if CORE_BLUETOOTH_RECEIVER is not None:
-                CORE_BLUETOOTH_RECEIVER.did_discover(ObjCInstance(advertisement_data))
+            self.did_discover(ObjCInstance(advertisement_data))
 
         def centralManagerDidUpdateState_(_self, _cmd, central):
             """Start scanning once CoreBluetooth becomes powered on."""
             manager = ObjCInstance(central)
             if manager.state() == 5:
                 manager.scanForPeripheralsWithServices_options_(None, None)
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.set_status("Waiting for first broadcast")
-            elif CORE_BLUETOOTH_APP is not None:
-                CORE_BLUETOOTH_APP.set_status("Bluetooth unavailable (state {})".format(manager.state()))
+                if self.app is not None:
+                    self.app.set_status("Waiting for first broadcast")
+            elif self.app is not None:
+                self.app.set_status("Bluetooth unavailable (state {})".format(manager.state()))
 
-        CORE_BLUETOOTH_DELEGATE = create_objc_class(
+        self._delegate_class = create_objc_class(
             "BleFountainCentralDelegate",
             ObjCClass("NSObject"),
             methods=[centralManager_didDiscoverPeripheral_advertisementData_RSSI_, centralManagerDidUpdateState_],
             protocols=["CBCentralManagerDelegate"],
         )
-        CORE_BLUETOOTH_RECEIVER = self
-        self.delegate = CORE_BLUETOOTH_DELEGATE.alloc().init()
+        self.delegate = self._delegate_class.alloc().init()
         self.central = ObjCClass("CBCentralManager").alloc().initWithDelegate_queue_options_(self.delegate, None, None)
 
     @on_main_thread
     def _stop_scan(self):
         """Stop the active CoreBluetooth scan and release its delegate."""
-        global CORE_BLUETOOTH_RECEIVER, CORE_BLUETOOTH_APP
-
         if self.central is not None:
             self.central.stopScan()
             self.central.setDelegate_(None)
             self.central = None
         self.delegate = None
-        CORE_BLUETOOTH_RECEIVER = None
-        if CORE_BLUETOOTH_APP is not None:
-            CORE_BLUETOOTH_APP.set_status("Stopped")
+        self._delegate_class = None
+        if self.app is not None:
+            self.app.set_status("Stopped")
 
 class BleFountainSender(object):
     """Broadcast a file as the shared protocol's service UUID frames."""
 
-    def __init__(self):
+    def __init__(self, app=None):
         """Initialize peripheral manager and sender state."""
+        self.app = app
+        self._delegate_class = None
+        self._is_active = False
         self.manager = None
         self.delegate = None
         self.broadcaster = None
@@ -568,68 +583,78 @@ class BleFountainSender(object):
         self.waiting_for_advertisement = False
         self.path = None
         self.sent_frames = 0
+        self._fps_count = 0
+        self._fps_last_time = time.time()
 
     def start(self, path):
         """Load a file and start CoreBluetooth service UUID advertising."""
-        global CORE_BLUETOOTH_SEND_DELEGATE, CORE_BLUETOOTH_SENDER
         with open(path, "rb") as stream:
             data = stream.read()
         self.path = path
         self.broadcaster = FountainFrameBroadcaster(data)
         self.sent_frames = 0
+        self._fps_count = 0
+        self._fps_last_time = time.time()
         self.running = True
-        CORE_BLUETOOTH_SENDER = self
+        self._is_active = True
         message = "Broadcast transfer {:04X}: {}".format(self.broadcaster.transfer_id, os.path.basename(path))
-        print(message)
-        if CORE_BLUETOOTH_APP is not None:
-            CORE_BLUETOOTH_APP.add_log(message)
+        if self.app is not None:
+            self.app.add_log(message)
 
         def peripheralManagerDidUpdateState_(_self, _cmd, peripheral):
             """Begin advertising after CoreBluetooth becomes powered on."""
             manager = ObjCInstance(peripheral)
-            if CORE_BLUETOOTH_SENDER is not self or not self.running:
+            if not self._is_active or not self.running:
                 return
             if manager.state() == 5:
                 self.powered_on = True
                 self._advertise_next()
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.set_status("Starting BLE broadcast")
+                if self.app is not None:
+                    self.app.set_status("Starting BLE broadcast")
             else:
                 self.powered_on = False
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.set_status("Bluetooth unavailable (state {})".format(manager.state()))
+                if self.app is not None:
+                    self.app.set_status("Bluetooth unavailable (state {})".format(manager.state()))
 
         def peripheralManagerDidStartAdvertising_error_(_self, _cmd, peripheral, error):
             """Report advertising results and schedule the next frame."""
-            if CORE_BLUETOOTH_SENDER is not self or not self.running:
+            if not self._is_active or not self.running:
                 return
             self.waiting_for_advertisement = False
             if error:
                 message = str(ObjCInstance(error).localizedDescription())
                 self.stop()
-                if CORE_BLUETOOTH_APP is not None:
-                    CORE_BLUETOOTH_APP.operation_button.title = "Choose File and Send"
-                    CORE_BLUETOOTH_APP.set_status("Unable to advertise: {}".format(message))
-                    CORE_BLUETOOTH_APP.add_log("BLE advertising failed: {}".format(message))
+                if self.app is not None:
+                    self.app.operation_button.title = "Choose File and Send"
+                    self.app.set_status("Unable to advertise: {}".format(message))
+                    self.app.add_log("BLE advertising failed: {}".format(message))
                 return
             self.sent_frames += 1
-            if CORE_BLUETOOTH_APP is not None:
-                CORE_BLUETOOTH_APP.set_status("Broadcasting {} ({} frames)".format(os.path.basename(self.path), self.sent_frames))
+            self._fps_count += 1
+            now = time.time()
+            if now - self._fps_last_time >= 1.0:
+                fps = self._fps_count / (now - self._fps_last_time)
+                self._fps_count = 0
+                self._fps_last_time = now
+                if self.app is not None:
+                    self.app.set_status("Broadcasting {} ({:.1f} fps)".format(os.path.basename(self.path), fps))
             ui.delay(self._advance, 0.02)
 
-        CORE_BLUETOOTH_SEND_DELEGATE = create_objc_class(
+        self._delegate_class = create_objc_class(
             "BleFountainPeripheralDelegate",
             ObjCClass("NSObject"),
             methods=[peripheralManagerDidUpdateState_, peripheralManagerDidStartAdvertising_error_],
             protocols=["CBPeripheralManagerDelegate"],
         )
-        self.delegate = CORE_BLUETOOTH_SEND_DELEGATE.alloc().init()
+        self.delegate = self._delegate_class.alloc().init()
         self.manager = ObjCClass("CBPeripheralManager").alloc().initWithDelegate_queue_options_(self.delegate, None, None)
 
     @on_main_thread
     def _advertise_next(self):
         """Advertise one UUID frame when the manager is ready."""
         if not self.running or not self.powered_on or self.manager is None or self.waiting_for_advertisement:
+            return
+        if self.manager.isAdvertising():
             return
         uuid_text = self.broadcaster.next_uuid()
         uuid = ObjCClass("CBUUID").UUIDWithString_(uuid_text)
@@ -643,34 +668,43 @@ class BleFountainSender(object):
         """Replace the current advertisement with the next protocol frame."""
         if not self.running or self.manager is None:
             return
-        self.manager.stopAdvertising()
+        if self.manager.isAdvertising():
+            self.manager.stopAdvertising(restype=c_void_p, argtypes=[])
+            ui.delay(self._advance, 0.01)
+            return
         self._advertise_next()
 
     @on_main_thread
     def stop(self):
         """Stop advertising and release the peripheral manager delegate."""
-        global CORE_BLUETOOTH_SENDER
         self.running = False
+        self._is_active = False
         self.waiting_for_advertisement = False
         if self.manager is not None:
-            self.manager.stopAdvertising()
+            if self.manager.isAdvertising():
+                self.manager.stopAdvertising(restype=c_void_p, argtypes=[])
             self.manager.setDelegate_(None)
             self.manager = None
         self.delegate = None
+        self._delegate_class = None
         self.powered_on = False
-        if CORE_BLUETOOTH_SENDER is self:
-            CORE_BLUETOOTH_SENDER = None
 
 class ProgressBar(ui.View):
     """Custom progress bar replacing the unavailable ui.ProgressView."""
 
     def __init__(self, progress=0.0, progress_tint_color="#16805d", track_tint_color="#d8dde3"):
         """Initialize progress bar colors and flex behavior."""
-        self.progress = progress
+        super().__init__()
+        self.progress = 0.0
         self.progress_tint_color = progress_tint_color
         self.track_tint_color = track_tint_color
         self.flex = "W"
-        super().__init__()
+        self.set_progress(progress)
+
+    def set_progress(self, value):
+        """Update progress and schedule the custom view to redraw."""
+        self.progress = max(0.0, min(1.0, float(value)))
+        self.set_needs_display()
 
     def draw(self):
         """Draw track and progress fill rectangles."""
@@ -682,6 +716,139 @@ class ProgressBar(ui.View):
             ui.fill_rect(0, 0, fill, self.height)
 
 
+class DirectoryFilePicker(object):
+    """File picker that lets the user drill down into subfolders and select a file."""
+
+    def __init__(self, directory):
+        """Initialize the picker rooted at the given directory."""
+        self.root_directory = os.path.abspath(directory)
+        self.current_directory = self.root_directory
+        self.history = []
+        self.selected_path = None
+
+        self.view = ui.View(frame=(0, 0, ui.get_screen_size()[0], 520))
+        self.view.name = "Select File"
+        self.view.background_color = "#f2f3f5"
+        self.view.flex = "W"
+
+        self.view_width = self.view.width
+
+        self.header = ui.View(frame=(0, 0, self.view_width, 44))
+        self.header.background_color = "#e8e8ea"
+        self.header.flex = "W"
+
+        self.back_button = ui.Button(title="< Back")
+        self.back_button.frame = (10, 8, 70, 28)
+        self.back_button.action = self._go_back
+        self.back_button.enabled = False
+
+        self.path_label = ui.Label(frame=(85, 5, self.view_width - 165, 34))
+        self.path_label.text = self.current_directory
+        self.path_label.font = ("<System>", 13)
+        self.path_label.text_color = "#000000"
+        self.path_label.flex = "W"
+
+        self.cancel_button = ui.Button(title="Cancel")
+        self.cancel_button.frame = (self.view_width - 70, 8, 60, 28)
+        self.cancel_button.action = self._cancel
+
+        self.header.add_subview(self.back_button)
+        self.header.add_subview(self.path_label)
+        self.header.add_subview(self.cancel_button)
+
+        self.table_view = ui.TableView(frame=(0, 44, self.view_width, 476))
+        self.table_view.data_source = self
+        self.table_view.delegate = self
+        self.table_view.flex = "W"
+
+        self.view.add_subview(self.header)
+        self.view.add_subview(self.table_view)
+
+        self._refresh()
+
+    def _refresh(self):
+        """Rebuild the item list for the current directory."""
+        try:
+            entries = os.listdir(self.current_directory)
+        except OSError:
+            entries = []
+
+        folders = []
+        files = []
+        for entry in entries:
+            full_path = os.path.join(self.current_directory, entry)
+            if os.path.isdir(full_path):
+                folders.append(entry)
+            elif os.path.isfile(full_path):
+                files.append(entry)
+
+        self.items = sorted(folders) + sorted(files)
+        self.table_view.reload_data()
+        self.path_label.text = self._short_path(self.current_directory)
+        self.back_button.enabled = len(self.history) > 0
+
+    @staticmethod
+    def _short_path(path):
+        """Replace the home directory prefix with ~ for display."""
+        home = os.path.expanduser("~")
+        if path.startswith(home):
+            return "~" + path[len(home):]
+        return path
+
+    def _go_back(self, sender):
+        """Navigate to the parent directory."""
+        if self.history:
+            self.current_directory = self.history.pop()
+            self._refresh()
+
+    def _cancel(self, sender):
+        """Cancel selection and close the picker."""
+        self.selected_path = None
+        self.view.close()
+
+    def tableview_number_of_sections(self, table_view):
+        """Return the number of sections."""
+        return 1
+
+    def tableview_number_of_rows(self, table_view, section):
+        """Return the number of items in the section."""
+        return len(self.items)
+
+    def tableview_cell_for_row(self, table_view, section, row):
+        """Return a cell for the given row."""
+        cell = ui.TableViewCell()
+        item = self.items[row]
+        full_path = os.path.join(self.current_directory, item)
+        if os.path.isdir(full_path):
+            cell.text_label.text = "📁 " + item
+        else:
+            cell.text_label.text = "📄 " + item
+        return cell
+
+    def tableview_did_select(self, table_view, section, row):
+        """Handle item selection: descend into folder or confirm file."""
+        item = self.items[row]
+        full_path = os.path.join(self.current_directory, item)
+        if os.path.isdir(full_path):
+            self.history.append(self.current_directory)
+            self.current_directory = full_path
+            self._refresh()
+        else:
+            self.selected_path = full_path
+            self.view.close()
+
+    def pick(self, title="Select file"):
+        """Present the picker modally and return the selected file path, or None on cancel."""
+        self.current_directory = self.root_directory
+        self.history = []
+        self.selected_path = None
+        self._refresh()
+        self.view.name = title
+        self.view.present("sheet")
+        self.view.wait_modal()
+        return self.selected_path
+
+
 class BleFountainView(ui.View):
     """Provide controls for sending and receiving BLE Fountain broadcasts."""
 
@@ -690,8 +857,8 @@ class BleFountainView(ui.View):
         self.frame = (0, 0, 400, 590)
         self.name = "BLE Fountain"
         self.background_color = "#f2f3f5"
-        self.receiver = BleFountainReceiver()
-        self.sender = BleFountainSender()
+        self.receiver = BleFountainReceiver(output_directory=OUTPUT_DIRECTORY, app=self)
+        self.sender = BleFountainSender(app=self)
         self.mode = "send"
         self.mode_selector = ui.SegmentedControl()
         self.mode_selector.segments = ["Send", "Receive"]
@@ -707,14 +874,13 @@ class BleFountainView(ui.View):
         self.status_label.text_color = "#202124"
         self.session_label = ui.Label(text="Active transfers: 0", alignment=ui.ALIGN_CENTER)
         self.session_label.text_color = "#5f6368"
-        self.output_label = ui.Label(text="Saved files: Documents", alignment=ui.ALIGN_CENTER)
+        self.output_label = ui.Label(text=self._output_label_text(), alignment=ui.ALIGN_CENTER)
         self.output_label.text_color = "#5f6368"
         self.saved_label = ui.Label(text="Completed transfers: 0", alignment=ui.ALIGN_CENTER)
         self.saved_label.text_color = "#5f6368"
         self.progress_label = ui.Label(text="Progress: waiting for a transfer", alignment=ui.ALIGN_CENTER)
         self.progress_label.text_color = "#5f6368"
         self.progress_bar = ProgressBar()
-        self.progress_bar.progress = 0.0
         self.progress_bar.progress_tint_color = "#16805d"
         self.progress_bar.track_tint_color = "#d8dde3"
         self.log_view = ui.TextView()
@@ -753,27 +919,54 @@ class BleFountainView(ui.View):
         self.receiver.stop()
 
     def change_mode(self, sender):
-        """Switch between sending and receiving, stopping the current operation."""
-        self.mode = "send" if sender.selected_index == 0 else "receive"
+        """Confirm stopping an active operation before switching modes."""
+        selected_mode = "send" if sender.selected_index == 0 else "receive"
+        if selected_mode == self.mode:
+            return
+        if self.sender.running or self.receiver.scanning:
+            sender.selected_index = 0 if self.mode == "send" else 1
+            self._pending_mode_sender = sender
+            self._pending_mode_selected = selected_mode
+            ui.delay(self._show_change_mode_confirmation, 0.1)
+            return
+        self._apply_mode_change(selected_mode)
+
+    def _show_change_mode_confirmation(self):
+        """Show stop confirmation and apply mode change if confirmed."""
+        sender = self._pending_mode_sender
+        selected_mode = self._pending_mode_selected
+        self._pending_mode_sender = None
+        self._pending_mode_selected = None
+        operation = "transmission" if self.sender.running else "reception"
+        result = dialogs.alert(
+            "Stop {}?".format(operation.title()),
+            "Switching modes will stop the current {}.".format(operation),
+            "OK",
+        )
+        if result is None:
+            return
         if self.sender.running:
             self.sender.stop()
-            self.add_log("Transmission stopped after changing mode.")
+            self.add_log("Transmission stopped after confirmation.")
         if self.receiver.scanning:
             self.receiver.stop()
-            self.add_log("Reception stopped after changing mode.")
+            self.add_log("Reception stopped after confirmation.")
+        sender.selected_index = 0 if selected_mode == "send" else 1
+        self._apply_mode_change(selected_mode)
+
+    def _apply_mode_change(self, selected_mode=None):
+        """Apply the selected mode to the UI controls."""
+        self.mode = selected_mode
         self.operation_button.background_color = "#16805d" if self.mode == "send" else "#1769aa"
         self.operation_button.title = "Choose File and Send" if self.mode == "send" else "Start Receiving"
         self.set_status("Send mode selected" if self.mode == "send" else "Receive mode selected")
         self.update_counts()
 
     def toggle_operation(self, sender):
-        """Start or stop only the operation selected by the mode toggle."""
+        """Confirm stopping, or start, the selected BLE operation."""
         if self.mode == "send":
             if self.sender.running:
-                self.sender.stop()
-                self.operation_button.title = "Choose File and Send"
-                self.set_status("Stopped")
-                self.add_log("Transmission stopped.")
+                ui.delay(self._confirm_stop_send, 0.1)
                 return
             self.operation_button.title = "Stop Sending"
             self.set_status("Waiting for file selection...")
@@ -781,27 +974,68 @@ class BleFountainView(ui.View):
             return
 
         if self.receiver.scanning:
+            ui.delay(self._confirm_stop_receive, 0.1)
+            return
+        self.operation_button.title = "Stop Receiving"
+        self.set_status("Starting Bluetooth scan...")
+        self.add_log("Waiting for the first broadcast...")
+        try:
+            self.receiver.start()
+        except Exception as error:
             self.receiver.stop()
             self.operation_button.title = "Start Receiving"
-            self.set_status("Stopped")
-            self.add_log("Reception stopped.")
-        else:
-            self.operation_button.title = "Stop Receiving"
-            self.set_status("Starting Bluetooth scan...")
-            self.add_log("Waiting for the first broadcast...")
-            try:
-                self.receiver.start()
-            except Exception as error:
-                self.receiver.stop()
-                self.operation_button.title = "Start Receiving"
-                self.set_status("Unable to start: {}".format(error))
-                self.add_log("Bluetooth scan could not be started: {}".format(error))
-                return
+            self.set_status("Unable to start: {}".format(error))
+            self.add_log("Bluetooth scan could not be started: {}".format(error))
+            return
         self.update_counts()
 
+    def _confirm_stop_send(self):
+        """Confirm stopping transmission and stop if confirmed."""
+        result = dialogs.alert(
+            "Stop transmission?",
+            "The current file broadcast will be stopped.",
+            "OK",
+        )
+        if result not in (1, "OK"):
+            self.operation_button.title = "Stop Sending"
+            return
+        self.sender.stop()
+        self.operation_button.title = "Choose File and Send"
+        self.set_status("Stopped")
+        self.add_log("Transmission stopped after confirmation.")
+
+    def _confirm_stop_receive(self):
+        """Confirm stopping reception and stop if confirmed."""
+        result = dialogs.alert(
+            "Stop reception?",
+            "The current BLE reception will be stopped.",
+            "OK",
+        )
+        if result not in (1, "OK"):
+            self.operation_button.title = "Stop Receiving"
+            return
+        self.receiver.stop()
+        self.operation_button.title = "Start Receiving"
+        self.set_status("Stopped")
+        self.add_log("Reception stopped after confirmation.")
+
+    def _output_label_text(self):
+        """Return the output directory label text with home directory abbreviated as ~."""
+        path = self.receiver.output_directory
+        return "Saved files: {}".format(self._short_path(path))
+
+    @staticmethod
+    def _short_path(path):
+        """Replace the home directory prefix with ~ for display."""
+        home = os.path.expanduser("~")
+        if path.startswith(home):
+            return "~" + path[len(home):]
+        return path
+
     def _pick_document(self):
-        """Open the document picker and start sending once a path is chosen."""
-        path = dialogs.pick_document()
+        """Pick a file from the shared output directory and start sending once chosen."""
+        picker = DirectoryFilePicker(self.receiver.output_directory)
+        path = picker.pick(title="Select file to send")
         if not path:
             self.operation_button.title = "Choose File and Send"
             self.set_status("Stopped")
@@ -837,13 +1071,13 @@ class BleFountainView(ui.View):
         current = self.receiver.get_progress()
         if current is None:
             self.progress_label.text = "Progress: waiting for a transfer"
-            self.progress_bar.progress = 0.0
+            self.progress_bar.set_progress(0.0)
             return
         transfer_id, progress = current
         percentage = progress["percentage"]
-        self.progress_bar.progress = percentage / 100.0
-        suffix = " SHA-256 verified" if progress["complete"] else ""
-        self.progress_label.text = "Transfer {:04X}: rank {}/{} equations ({}%{})".format(
+        self.progress_bar.set_progress(percentage / 100.0)
+        suffix = " MD5 verified" if progress["complete"] else ""
+        self.progress_label.text = "Transfer {:04X}: {}/{} ({}%{})".format(
             transfer_id, progress["rank"], progress["total"], percentage, suffix
         )
 
@@ -862,9 +1096,9 @@ class BleFountainView(ui.View):
                 self.operation_button.title = "Start Receiving"
                 self.set_status("Stopped after receive error")
             self.update_counts()
-        ui.delay(self.poll_receiver, 0.15)
+        ui.delay(self.poll_receiver, 0.1)
 
 if __name__ == "__main__":
-    CORE_BLUETOOTH_APP = BleFountainView()
-    CORE_BLUETOOTH_APP.present("sheet")
-    ui.delay(CORE_BLUETOOTH_APP.poll_receiver, 0.15)
+    app = BleFountainView()
+    app.present("sheet")
+    ui.delay(app.poll_receiver, 0.1)
